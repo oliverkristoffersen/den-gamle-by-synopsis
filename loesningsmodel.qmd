@@ -12,7 +12,7 @@ format:
 
 Eksamensprojekt på 1. semester, dataanalyse. Filen indeholder koden og en forklaring af, hvad den gør. Data og resultater er ikke med her. De ligger i afleveringen i WISEflow. README beskriver, hvilke filer koden skal bruge.
 
-Filen følger faserne i CRISP-DM. Antagelser, som ikke kan ses i data, er markeret med [GÆT].
+Filen følger faserne i CRISP-DM. Flere hjælpefunktioner er tilpasset fra Bjarne Taulo Sørensens undervisningseksempler. Antagelser, som ikke kan ses i data, er markeret med [GÆT].
 
 ## Opsætning
 
@@ -30,10 +30,10 @@ from numpy.polynomial import Polynomial
 from sklearn.cross_decomposition import PLSRegression
 from sklearn.decomposition import PCA
 from sklearn.linear_model import Lasso, LinearRegression, Ridge
-from sklearn.metrics import mean_absolute_error, root_mean_squared_error
+from sklearn.metrics import mean_absolute_error, mean_squared_error
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.neighbors import KNeighborsRegressor
-from sklearn.pipeline import make_pipeline
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 ```
 
@@ -44,15 +44,17 @@ from sklearn.preprocessing import StandardScaler
 #| label: indstillinger
 # Data ligger i mappen data ved siden af dokumentet
 MAPPE = Path("data")
-LOGFIL = MAPPE / "entranceLogs_anonymiseret_2023_2025.parquet"
+DATAFIL = MAPPE / "entranceLogs_anonymiseret_2023_2025.parquet"
 VAREFIL = MAPPE / "itemNo.csv"
 
 TEST_START = "2025-01-01"   # alt fra denne dato er testdata
+HORISONT = 30               # antal dage i hver valideringsblok
+ANTAL_FOLDS = 12            # 12 x 30 dage dækker næsten hele 2024
 REGNSKAB_2024 = 568_275     # gæster i 2024 ifølge årsregnskabet
 
-assert LOGFIL.exists(), "Læg datafilerne i mappen data, se README"
+assert DATAFIL.exists(), "Læg datafilerne i mappen data, se README"
 
-# Mapper til figurer og tabeller
+# Mapper til de figurer og tabeller, koden gemmer
 Path("figurer").mkdir(exist_ok=True)
 Path("tabeller").mkdir(exist_ok=True)
 ```
@@ -74,7 +76,7 @@ Opgaven er at forudsige antal gæster pr. dag.
 
 ```{python}
 #| label: indlaes-logs
-logs = pd.read_parquet(LOGFIL)
+logs = pd.read_parquet(DATAFIL)
 print(f"{len(logs)} scanninger")
 logs.head()
 ```
@@ -191,11 +193,13 @@ print(f"Fjernet: {fjernes.sum()} scanninger, {logs.loc[fjernes, 'guests'].sum()}
 
 ```{python}
 #| label: aggreger
-# Læg gæsterne sammen pr. dato
+# Læg gæsterne sammen pr. dato, og giv kolonnerne danske navne
 dagligt = (
     renset.groupby("entranceDate", as_index=False)["guests"].sum()
           .rename(columns={"entranceDate": "dato", "guests": "besog"})
 )
+
+# Lav datoen om til en rigtig pandas-dato, og sortér fra ældst til nyest
 dagligt["dato"] = pd.to_datetime(dagligt["dato"])
 dagligt = dagligt.sort_values("dato").reset_index(drop=True)
 
@@ -208,9 +212,12 @@ dagligt.head()
 
 ```{python}
 #| label: tjek-dage
+# Lige mange kalenderdage og rækker betyder, at ingen dage mangler
 alle_dage = pd.date_range(dagligt["dato"].min(), dagligt["dato"].max())
 assert len(alle_dage) == len(dagligt), "Der mangler dage i datasættet"
-assert (dagligt["besog"] > 0).all(), "Der er dage uden gæster, så log virker ikke"
+
+# log(0) findes ikke, så alle dage skal have mindst én gæst
+assert (dagligt["besog"] > 0).all(), "Der er dage uden gæster"
 ```
 
 Cellen stopper med en fejl, hvis der mangler dage, eller hvis en dag har 0 gæster. Log af 0 findes ikke.
@@ -231,13 +238,13 @@ plt.show()
 dagligt["maaned"] = dagligt["dato"].dt.month
 dagligt["ugedag"] = dagligt["dato"].dt.dayofweek   # 0 = mandag
 
-fig, akser = plt.subplots(1, 2, figsize=(10, 3.5))
-dagligt.groupby("maaned")["besog"].mean().plot.bar(ax=akser[0], color="#1f3b5c")
-akser[0].set_xlabel("Måned")
-akser[0].set_ylabel("Gns. gæster pr. dag")
-dagligt.groupby("ugedag")["besog"].mean().plot.bar(ax=akser[1], color="#1f3b5c")
-akser[1].set_xticklabels(["man", "tir", "ons", "tor", "fre", "lør", "søn"], rotation=0)
-akser[1].set_xlabel("Ugedag")
+fig, axes = plt.subplots(1, 2, figsize=(10, 3.5))
+dagligt.groupby("maaned")["besog"].mean().plot.bar(ax=axes[0], color="#1f3b5c")
+axes[0].set_xlabel("Måned")
+axes[0].set_ylabel("Gns. gæster pr. dag")
+dagligt.groupby("ugedag")["besog"].mean().plot.bar(ax=axes[1], color="#1f3b5c")
+axes[1].set_xticklabels(["man", "tir", "ons", "tor", "fre", "lør", "søn"], rotation=0)
+axes[1].set_xlabel("Ugedag")
 plt.tight_layout()
 fig.savefig("figurer/maaned_ugedag.pdf", bbox_inches="tight")
 plt.show()
@@ -261,18 +268,19 @@ Helligdagene hentes fra Nager.Date. 2026 er med, fordi 31. december 2025 ellers 
 #| label: hent-helligdage
 HELLIGDAGSFIL = MAPPE / "helligdage_nager.csv"
 
-def hent_helligdage(aar):
-    svar = requests.get(f"https://date.nager.at/api/v3/PublicHolidays/{aar}/DK", timeout=10)
+def hent_helligdage(aar, land="DK"):
+    """Hent alle helligdage for ét år fra Nager.Date."""
+    url = f"https://date.nager.at/api/v3/PublicHolidays/{aar}/{land}"
+    svar = requests.get(url, timeout=10)
     svar.raise_for_status()
     return pd.DataFrame(svar.json())
 
-# Hent kun fra Nager.Date, hvis filen ikke findes
+# Hent kun fra internettet, hvis filen ikke findes
 if not HELLIGDAGSFIL.exists():
-    hentet = pd.concat([hent_helligdage(aar) for aar in range(2023, 2027)],
-                       ignore_index=True)
-    # Kun officielle helligdage
-    hentet = hentet[["Public" in t for t in hentet["types"]]]
-    hentet[["date", "localName"]].to_csv(HELLIGDAGSFIL, index=False)
+    helligdage = pd.concat([hent_helligdage(aar) for aar in range(2023, 2027)], ignore_index=True)
+    # Behold kun de officielle helligdage
+    helligdage = helligdage[["Public" in t for t in helligdage["types"]]]
+    helligdage[["date", "localName"]].to_csv(HELLIGDAGSFIL, index=False)
 
 helligdage = pd.read_csv(HELLIGDAGSFIL, parse_dates=["date"])
 helligdage
@@ -280,21 +288,24 @@ helligdage
 
 ```{python}
 #| label: helligdag-variable
-helligdatoer = set(helligdage["date"])
+en_dag = pd.Timedelta(days=1)
 
-dagligt["helligdag"] = dagligt["dato"].isin(helligdatoer).astype(int)
-dagligt["dag_foer_helligdag"] = (dagligt["dato"] + pd.Timedelta(days=1)).isin(helligdatoer).astype(int)
-dagligt["dag_efter_helligdag"] = (dagligt["dato"] - pd.Timedelta(days=1)).isin(helligdatoer).astype(int)
+# 1 hvis dagen selv, dagen i morgen eller dagen i går er en helligdag
+dagligt["helligdag"] = dagligt["dato"].isin(helligdage["date"]).astype(int)
+dagligt["dag_foer_helligdag"] = (dagligt["dato"] + en_dag).isin(helligdage["date"]).astype(int)
+dagligt["dag_efter_helligdag"] = (dagligt["dato"] - en_dag).isin(helligdage["date"]).astype(int)
 
-# Indeklemt fridag: en fredag lige efter en helligdag (fx fredag efter Kr. Himmelfart)
-dagligt["indeklemt"] = ((dagligt["ugedag"] == 4) & (dagligt["dag_efter_helligdag"] == 1)
-                        & (dagligt["helligdag"] == 0)).astype(int)
+# Indeklemt fridag: en fredag lige efter en helligdag, fx fredag efter Kr. Himmelfart
+er_fredag = dagligt["ugedag"] == 4
+efter_helligdag = dagligt["dag_efter_helligdag"] == 1
+ikke_helligdag = dagligt["helligdag"] == 0
+dagligt["indeklemt"] = (er_fredag & efter_helligdag & ikke_helligdag).astype(int)
 
 dagligt[["helligdag", "dag_foer_helligdag", "dag_efter_helligdag", "indeklemt"]].sum()
 ```
 
 - `dato + 1 dag` ligger i helligdagene, hvis dagen i morgen er en helligdag. Altså er dagen i dag "dagen før".
-- `isin` giver `True`, når datoen findes i mængden af helligdatoer. `astype(int)` laver det om til 0 og 1.
+- `isin` giver `True`, når datoen findes i listen over helligdage. `astype(int)` laver det om til 0 og 1.
 - Juleaftensdag og nytårsaftensdag er ikke officielle helligdage, men de dækkes af "dagen før".
 
 ### Skoleferier
@@ -326,20 +337,22 @@ skoleferier = pd.DataFrame([
 
 ```{python}
 #| label: ferie-variable
-# Én 0/1-kolonne pr. ferietype
+# Én kolonne pr. ferietype, hvor alle dage starter med 0
 for ferie in skoleferier["ferie"].unique():
-    kolonne = f"ferie_{ferie}"
-    dagligt[kolonne] = 0
-    for _, periode in skoleferier[skoleferier["ferie"] == ferie].iterrows():
-        i_perioden = dagligt["dato"].between(periode["start"], periode["slut"])
-        dagligt.loc[i_perioden, kolonne] = 1
+    dagligt["ferie_" + ferie] = 0
 
-ferie_kolonner = [k for k in dagligt.columns if k.startswith("ferie_")]
+# Sæt 1 på de dage, der ligger i en ferie
+for ferie, start, slut in zip(skoleferier["ferie"], skoleferier["start"], skoleferier["slut"]):
+    i_ferien = dagligt["dato"].between(start, slut)
+    dagligt.loc[i_ferien, "ferie_" + ferie] = 1
+
+# 1 hvis dagen ligger i en af de fem ferier
+ferie_kolonner = ["ferie_jul", "ferie_vinter", "ferie_paaske", "ferie_sommer", "ferie_efteraar"]
 dagligt["skoleferie"] = dagligt[ferie_kolonner].max(axis=1)
 dagligt[ferie_kolonner + ["skoleferie"]].sum()
 ```
 
-- Den ydre løkke går gennem de fem ferietyper. Den indre løkke går gennem hver periode af den type, fx de tre sommerferier.
+- Den første løkke laver en kolonne med 0 for hver ferietype. Den anden går gennem ferierne én ad gangen og skriver 1 på feriedagene. `zip` giver ferie, start og slut for én ferie ad gangen.
 - `between(start, slut)` er `True` for datoer fra og med start til og med slut.
 - `skoleferie` er 1, hvis dagen ligger i en hvilken som helst ferie. `max(axis=1)` tager det største tal på tværs af ferie-kolonnerne i hver række.
 
@@ -350,17 +363,17 @@ Måneden fanger, at december er anderledes, men ikke at dagene op mod jul er det
 ```{python}
 #| label: advent
 def foerste_advent(aar):
+    """Datoen for 1. søndag i advent."""
     # 4. søndag i advent er den sidste søndag før 25. december
     juledag = pd.Timestamp(aar, 12, 25)
     fjerde_advent = juledag - pd.Timedelta(days=juledag.dayofweek + 1)
     return fjerde_advent - pd.Timedelta(weeks=3)
 
 dagligt["advent"] = 0
-for aar in dagligt["aar"].unique():
+for aar in [2023, 2024, 2025]:
     i_advent = dagligt["dato"].between(foerste_advent(aar), pd.Timestamp(aar, 12, 23))
     dagligt.loc[i_advent, "advent"] = 1
-
-[foerste_advent(aar).date() for aar in range(2023, 2026)]
+    print(aar, foerste_advent(aar).date())
 ```
 
 - `dayofweek` er 0 for mandag og 6 for søndag. Trækker jeg `dayofweek + 1` dage fra 25. december, lander jeg på søndagen før.
@@ -374,6 +387,9 @@ Vejret hentes fra DMI's Climate Data API for stationen i Ødum (06072). Jeg brug
 #| label: hent-vejr
 VEJRFIL = MAPPE / "vejr_dmi_oedum.csv"
 URL = "https://opendataapi.dmi.dk/v2/climateData/collections/stationValue/items"
+STATION = "06072"  # Ødum
+
+# DMI's navn til venstre og kolonnenavnet til højre
 parametre = {
     "mean_temp": "temperatur",        # døgnets middeltemperatur (grader C)
     "acc_precip": "nedboer",          # døgnets nedbør (mm)
@@ -381,23 +397,28 @@ parametre = {
     "mean_wind_speed": "vind",        # middelvind (m/s)
 }
 
-# Hent kun fra DMI, hvis filen ikke findes, så API'et ikke kaldes ved hver render
+# Hent kun fra DMI, hvis filen ikke findes
 if not VEJRFIL.exists():
-    vejr = {}
+    data = {}
     for dmi_navn, kolonne in parametre.items():
-        svar = requests.get(URL, params={
-            "stationId": "06072",
+        params = {
+            "stationId": STATION,
             "parameterId": dmi_navn,
-            "timeResolution": "day",
+            "timeResolution": "day",      # én værdi pr. døgn
             "datetime": "2022-12-31T00:00:00Z/2026-01-01T00:00:00Z",
             "limit": 2000,
-        })
+        }
+        svar = requests.get(URL, params=params)
         svar.raise_for_status()
+
         for feature in svar.json()["features"]:
             # "from" er døgnets start i dansk tid, fx 2023-01-01T00:00:00+01:00
             dato = feature["properties"]["from"][:10]
-            vejr.setdefault(dato, {})[kolonne] = feature["properties"]["value"]
-    vejr = pd.DataFrame.from_dict(vejr, orient="index").sort_index()
+            if dato not in data:
+                data[dato] = {}
+            data[dato][kolonne] = feature["properties"]["value"]
+
+    vejr = pd.DataFrame.from_dict(data, orient="index").sort_index()
     vejr.index.name = "dato"
     vejr.to_csv(VEJRFIL)
 
@@ -407,20 +428,22 @@ vejr.describe().round(1)
 
 - DMI's tider er i UTC, og det danske døgn 1. januar starter kl. 23:00 UTC den 31. december. Derfor starter perioden en dag tidligere. Den ekstra dag i hver ende forsvinder, når vejret kobles på billetdata.
 - `["from"][:10]` tager de første 10 tegn af tidspunktet, altså datoen.
-- `setdefault(dato, {})` opretter en tom dict til datoen, hvis den ikke findes, og returnerer den.
+- `data` er en dict med én post pr. dato, og hver post er en dict med dagens målinger.
 
 ```{python}
 #| label: koble-vejr
+vejrvariable = ["temperatur", "nedboer", "sol", "vind"]
 dagligt = dagligt.merge(vejr, on="dato", how="left")
+
 print("Dage uden vejrdata:")
-dagligt[list(parametre.values())].isna().sum()
+dagligt[vejrvariable].isna().sum()
 ```
 
 ```{python}
 #| label: udfyld-vejr
 # Enkelte manglende dage udfyldes med dagen før (stationen kan have haft udfald)
-dagligt[list(parametre.values())] = dagligt[list(parametre.values())].ffill()
-assert dagligt[list(parametre.values())].notna().all().all()
+dagligt[vejrvariable] = dagligt[vejrvariable].ffill()
+dagligt[vejrvariable].isna().sum()
 ```
 
 Modellen trænes på det faktiske vejr. I drift kendes kun prognosen, så en model med vejr ser bedre ud i testen, end den vil være i praksis. Derfor laver jeg en model med og en model uden vejr.
@@ -433,7 +456,11 @@ En ekstrem dag kan være en fejl i data eller en rigtig dag med usædvanligt man
 #| label: ekstreme-dage
 # Median af de 29 dage omkring dagen, så december ikke sammenlignes med januar
 niveau = dagligt["besog"].rolling(29, center=True, min_periods=15).median()
-ekstreme = dagligt.assign(forhold=dagligt["besog"] / niveau).sort_values("forhold")
+
+ekstreme = dagligt.copy()
+ekstreme["forhold"] = ekstreme["besog"] / niveau
+ekstreme = ekstreme.sort_values("forhold")
+
 kolonner = ["dato", "besog", "forhold", "ugedag", "nedboer", "skoleferie", "helligdag"]
 ekstreme[kolonner].head(12)
 ```
@@ -466,7 +493,7 @@ Datoerne ligger i tre små csv-filer. Her laver jeg dem om til én kolonne pr. v
 ```{python}
 #| label: perioder
 def i_perioder(perioder):
-    # 1 på alle dage, der ligger i mindst én af perioderne, ellers 0
+    """1 på alle dage, der ligger i mindst én af perioderne, ellers 0."""
     markeret = pd.Series(0, index=dagligt.index)
     for start, slut in zip(perioder["start"], perioder["slut"]):
         markeret[dagligt["dato"].between(start, slut)] = 1
@@ -477,10 +504,14 @@ def i_perioder(perioder):
 #| label: udenlandske-ferier
 ferier = pd.read_csv(MAPPE / "udenlandske_skoleferier.csv")
 tyske = ferier[ferier["land"] == "Tyskland"]
+norske = ferier[ferier["land"] == "Norge"]
 
-# Fra 0 til 4: hvor mange af de fire tyske delstater har ferie den dag
-dagligt["antal_tyske_ferier"] = sum(i_perioder(delstat) for _, delstat in tyske.groupby("omraade"))
-dagligt["ferie_norge"] = i_perioder(ferier[ferier["land"] == "Norge"])
+# Tæl op, hvor mange af de fire tyske delstater der har ferie den dag (0 til 4)
+dagligt["antal_tyske_ferier"] = 0
+for delstat in tyske["omraade"].unique():
+    dagligt["antal_tyske_ferier"] += i_perioder(tyske[tyske["omraade"] == delstat])
+
+dagligt["ferie_norge"] = i_perioder(norske)
 ```
 
 ```{python}
@@ -489,14 +520,18 @@ museet = pd.read_csv(MAPPE / "den_gamle_by_datoer.csv")
 dagligt["aftenjul"] = i_perioder(museet[museet["type"] == "aftenjul"])
 
 # Julesæsonen regnes fra fredagen alle tre år
-dagligt["jul_i_dgb"] = i_perioder(pd.DataFrame({
+julesaeson = pd.DataFrame({
     "start": ["2023-11-17", "2024-11-15", "2025-11-14"],
-    "slut": ["2023-12-31", "2024-12-31", "2025-12-31"]}))
+    "slut":  ["2023-12-31", "2024-12-31", "2025-12-31"],
+})
+dagligt["jul_i_dgb"] = i_perioder(julesaeson)
 
 # K7-ugen er uge 37, hvor 18 til 27-årige kommer gratis ind
-dagligt["k7_uge"] = i_perioder(pd.DataFrame({
+k7_uger = pd.DataFrame({
     "start": ["2023-09-11", "2024-09-09", "2025-09-08"],
-    "slut": ["2023-09-17", "2024-09-15", "2025-09-14"]}))
+    "slut":  ["2023-09-17", "2024-09-15", "2025-09-14"],
+})
+dagligt["k7_uge"] = i_perioder(k7_uger)
 ```
 
 ```{python}
@@ -505,8 +540,10 @@ arrangementer = pd.read_csv(MAPPE / "arrangementer_aarhus.csv")
 for navn in ["Festuge", "NorthSide", "Jazzfestival", "Halvmarathon", "SPOT"]:
     dagligt[navn.lower()] = i_perioder(arrangementer[arrangementer["arrangement"] == navn])
 
-dagligt[["antal_tyske_ferier", "ferie_norge", "aftenjul", "jul_i_dgb", "k7_uge",
-         "festuge", "northside", "jazzfestival", "halvmarathon", "spot"]].gt(0).sum()
+# Antal dage, hvor hver variabel ikke er 0
+nye = ["antal_tyske_ferier", "ferie_norge", "aftenjul", "jul_i_dgb", "k7_uge",
+       "festuge", "northside", "jazzfestival", "halvmarathon", "spot"]
+(dagligt[nye] > 0).sum()
 ```
 
 - `zip` giver start og slut for én periode ad gangen.
@@ -528,11 +565,14 @@ dagligt[["dato", "besog", "besog_sidste_aar"]].iloc[362:367]
 
 ```{python}
 #| label: split
+# True for dage før 2025 (træning), False for 2025 (test)
 er_train = dagligt["dato"] < TEST_START
-traen = dagligt[er_train]
+
+# ~ betyder "ikke", så test er alle de andre dage
+train = dagligt[er_train]
 test = dagligt[~er_train]
 
-print(f"Træning: {traen['dato'].min().date()} til {traen['dato'].max().date()} ({len(traen)} dage)")
+print(f"Træning: {train['dato'].min().date()} til {train['dato'].max().date()} ({len(train)} dage)")
 print(f"Test:    {test['dato'].min().date()} til {test['dato'].max().date()} ({len(test)} dage)")
 ```
 
@@ -543,7 +583,7 @@ Jeg deler efter dato og ikke tilfældigt. Ellers ville modellen lære af dage, d
 ```{python}
 #| label: benchmark
 mae = mean_absolute_error(test["besog"], test["besog_sidste_aar"])
-rmse = root_mean_squared_error(test["besog"], test["besog_sidste_aar"])
+rmse = np.sqrt(mean_squared_error(test["besog"], test["besog_sidste_aar"]))
 print(f"Benchmark 2025, samme ugedag sidste år: MAE {mae:.0f}, RMSE {rmse:.0f} gæster pr. dag")
 ```
 
@@ -551,18 +591,19 @@ Benchmarken bruger kun 2024 til at gætte 2025. MAE er den gennemsnitlige fejl i
 
 ```{python}
 #| label: benchmark-pr-maaned
-fejl_pr_maaned = (
-    test.assign(abs_fejl=(test["besog"] - test["besog_sidste_aar"]).abs())
-        .groupby("maaned")
-        .agg(gns_besog=("besog", "mean"), mae=("abs_fejl", "mean"))
-        .round(0)
-)
-fejl_pr_maaned["mae_pct"] = (fejl_pr_maaned["mae"] / fejl_pr_maaned["gns_besog"] * 100).round(0)
+# Dagens fejl uden fortegn
+fejl = np.abs(test["besog"] - test["besog_sidste_aar"])
+
+fejl_pr_maaned = pd.DataFrame({
+    "gns_besog": test.groupby("maaned")["besog"].mean(),
+    "mae": fejl.groupby(test["maaned"]).mean(),
+}).round(0)
+fejl_pr_maaned["mae_pct"] = (100 * fejl_pr_maaned["mae"] / fejl_pr_maaned["gns_besog"]).round(0)
 fejl_pr_maaned
 ```
 
-- `assign` laver en ny kolonne med den numeriske fejl uden at ændre `test`.
-- `agg` beregner gennemsnitligt besøg og MAE pr. måned. `mae_pct` er fejlen i procent af månedens normale besøg.
+- `np.abs` fjerner fortegnet, så 100 for meget og 100 for lidt tæller lige meget.
+- `groupby` beregner gennemsnitligt besøg og MAE pr. måned. `mae_pct` er fejlen i procent af månedens normale besøg.
 
 ```{python}
 #| label: figur-benchmark-jul
@@ -596,15 +637,18 @@ y er antal gæster pr. dag. Den første x er antal gæster samme ugedag sidste �
 
 ```{python}
 #| label: korrelation
+# Kun 2024 har et tal for samme ugedag sidste år
 enkel = dagligt[dagligt["aar"] == 2024]
-x, y1 = enkel["besog_sidste_aar"], enkel["besog"]
+x = enkel["besog_sidste_aar"]
+y = enkel["besog"]
 
-kovarians = np.cov(x, y1, ddof=1)[0, 1]
-r = kovarians / (np.std(x, ddof=1) * np.std(y1, ddof=1))
+kovarians = np.cov(x, y, ddof=1)[0, 1]
+r = kovarians / (np.std(x, ddof=1) * np.std(y, ddof=1))
+
 print(f"Varians x: {np.var(x, ddof=1):,.0f}")
-print(f"Varians y: {np.var(y1, ddof=1):,.0f}")
+print(f"Varians y: {np.var(y, ddof=1):,.0f}")
 print(f"Kovarians: {kovarians:,.0f}")
-print(f"Korrelation: {r:.2f}, med numpy: {np.corrcoef(x, y1)[0, 1]:.2f}")
+print(f"Korrelation: {r:.2f}, med numpy: {np.corrcoef(x, y)[0, 1]:.2f}")
 ```
 
 Kovariansen er svær at bruge, fordi enheden er gæster gange gæster. Korrelationen er omregnet til mellem -1 og 1 og kan derfor sammenlignes.
@@ -613,22 +657,24 @@ Kovariansen er svær at bruge, fordi enheden er gæster gange gæster. Korrelati
 
 ```{python}
 #| label: figur-korrelation
-traen_dage = dagligt[er_train].copy()
-traen_dage["dag_paa_aaret"] = traen_dage["dato"].dt.dayofyear
+dagligt["dag_paa_aaret"] = dagligt["dato"].dt.dayofyear
+train = dagligt[er_train]
 
-fig, akser = plt.subplots(1, 3, figsize=(11, 3.5), sharey=True)
-for ax, navn in zip(akser, ["besog_sidste_aar", "temperatur", "dag_paa_aaret"]):
-    r = traen_dage["besog"].corr(traen_dage[navn])
-    ax.scatter(traen_dage[navn], traen_dage["besog"], color="black", s=8, alpha=1 / 3)
+fig, axes = plt.subplots(1, 3, figsize=(11, 3.5), sharey=True)
+for ax, navn in zip(axes, ["besog_sidste_aar", "temperatur", "dag_paa_aaret"]):
+    r = train["besog"].corr(train[navn])
+    ax.scatter(train[navn], train["besog"], color="black", s=8, alpha=1 / 3)
     ax.set_title(f"r = {r:.2f}")
     ax.set_xlabel(navn)
-akser[0].set_ylabel("Gæster pr. dag")
+axes[0].set_ylabel("Gæster pr. dag")
 plt.tight_layout()
 fig.savefig("figurer/korrelation.pdf", bbox_inches="tight")
 plt.show()
 
-uden_jul = traen_dage[traen_dage["maaned"] <= 10]
-print(f"Temperatur, januar til oktober: r = {uden_jul['besog'].corr(uden_jul['temperatur']):.2f}")
+# Samme korrelation uden november og december
+uden_jul = train[train["maaned"] <= 10]
+r_uden_jul = uden_jul["besog"].corr(uden_jul["temperatur"])
+print(f"Temperatur, januar til oktober: r = {r_uden_jul:.2f}")
 ```
 
 Temperatur regnes også uden november og december, fordi december er kold og samtidig travl. Derfor sorterer jeg ikke variable fra på korrelation alene.
@@ -637,11 +683,20 @@ Temperatur regnes også uden november og december, fordi december er kold og sam
 
 ```{python}
 #| label: enkel-regression
-model1 = sm.OLS(y1, sm.add_constant(x)).fit()
-print(model1.params.round(3))
+X = sm.add_constant(x)
+regression = sm.OLS(y, X).fit()
+print(regression.params.round(3))
 
-tabel = pd.DataFrame({"dato": enkel["dato"], "x": x, "y": y1,
-                      "fitted value": model1.fittedvalues.round(0), "residual": model1.resid.round(0)})
+fitted_values = regression.fittedvalues
+residuals = regression.resid
+
+tabel = pd.DataFrame({
+    "dato": enkel["dato"],
+    "x": x,
+    "y": y,
+    "fitted value": fitted_values.round(0),
+    "residual": residuals.round(0),
+})
 tabel.head()
 ```
 
@@ -649,27 +704,50 @@ Fitted value er linjens gæt for dagen. Residual er det faktiske antal minus gæ
 
 ```{python}
 #| label: figur-residualer
+# Kun hver 30. dag, så man kan se residualerne
 vist = tabel.iloc[14::30]
-b0, b1 = model1.params
-snit = y1.mean()
+b0, b1 = regression.params
+gennemsnit = np.mean(y)
 
-fig, akser = plt.subplots(2, 2, figsize=(10, 9))
-titler = ["Residualer", "Ingen model: afvigelser fra gennemsnittet",
-          "Kvadrerede afvigelser fra regressionslinjen", "Kvadrerede afvigelser fra gennemsnittet"]
-for i, ax in enumerate(akser.flat):
+def grundplot(ax, titel):
+    """Punkterne, regressionslinjen (blå) og gennemsnittet (rød)."""
     ax.scatter(vist["x"], vist["y"], color="black", s=15, zorder=3)
     ax.axline((0, b0), slope=b1, color="blue")
-    ax.axhline(snit, color="red")
-    farve = "blue" if i % 2 == 0 else "red"
-    gaet = vist["fitted value"] if i % 2 == 0 else pd.Series(snit, index=vist.index)
-    ax.vlines(vist["x"], gaet, vist["y"], color=farve)
-    if i >= 2:
-        # Kvadratets side er lige så lang som residualet
-        for xi, yi, gi in zip(vist["x"], vist["y"], gaet):
-            ax.add_patch(plt.Rectangle((xi, min(yi, gi)), abs(yi - gi), abs(yi - gi),
-                                       fill=False, edgecolor=farve))
-    ax.set(title=titler[i], xlim=(0, 4500), ylim=(0, 4500),
+    ax.axhline(gennemsnit, color="red")
+    ax.set(title=titel, xlim=(0, 4500), ylim=(0, 4500),
            xlabel="Samme ugedag sidste år", ylabel="Gæster 2024")
+
+def lodrette_afvigelser(ax, gaet, farve):
+    """En lodret streg fra gættet til det faktiske antal."""
+    for xi, yi, gi in zip(vist["x"], vist["y"], gaet):
+        ax.plot([xi, xi], [yi, gi], color=farve)
+
+def kvadrater(ax, gaet, farve):
+    """Et kvadrat, hvor siden er lige så lang som afvigelsen."""
+    for xi, yi, gi in zip(vist["x"], vist["y"], gaet):
+        side = abs(gi - yi)
+        ax.plot([xi, xi], [yi, gi], color=farve)
+        ax.plot([xi, xi + side], [yi, yi], color=farve)
+        ax.plot([xi, xi + side], [gi, gi], color=farve)
+        ax.plot([xi + side, xi + side], [gi, yi], color=farve)
+
+# To slags gæt: regressionslinjen og det samme gennemsnit hver dag
+gaet_linje = vist["fitted value"]
+gaet_gennemsnit = np.full(len(vist), gennemsnit)
+
+fig, axes = plt.subplots(2, 2, figsize=(10, 9))
+grundplot(axes[0, 0], "Residualer")
+lodrette_afvigelser(axes[0, 0], gaet_linje, "blue")
+
+grundplot(axes[0, 1], "Ingen model: afvigelser fra gennemsnittet")
+lodrette_afvigelser(axes[0, 1], gaet_gennemsnit, "red")
+
+grundplot(axes[1, 0], "Kvadrerede afvigelser fra regressionslinjen")
+kvadrater(axes[1, 0], gaet_linje, "blue")
+
+grundplot(axes[1, 1], "Kvadrerede afvigelser fra gennemsnittet")
+kvadrater(axes[1, 1], gaet_gennemsnit, "red")
+
 plt.tight_layout()
 fig.savefig("figurer/residualer.pdf", bbox_inches="tight")
 plt.show()
@@ -681,14 +759,14 @@ Linjen er beregnet på alle dage i 2024, men figuren viser kun hver 30. dag. De 
 
 ```{python}
 #| label: kvadratsummer
-rss = np.sum((y1 - model1.fittedvalues) ** 2)
-tss = np.sum((y1 - snit) ** 2)
-ess = np.sum((model1.fittedvalues - snit) ** 2)
+rss = np.sum(residuals**2)
+tss = np.sum((y - np.mean(y))**2)
+ess = np.sum((fitted_values - np.mean(y))**2)
 
 print(f"RSS: {rss:,.0f}")
 print(f"TSS: {tss:,.0f}")
 print(f"ESS: {ess:,.0f}, tjek TSS - RSS: {tss - rss:,.0f}")
-print(f"R2:  {ess / tss:.3f}, fra statsmodels: {model1.rsquared:.3f}")
+print(f"R2:  {ess / tss:.3f}, fra statsmodels: {regression.rsquared:.3f}")
 ```
 
 RSS er summen af de blå kvadrater, og TSS er summen af de røde. ESS er forskellen, altså det modellen forklarer. R2 er ESS delt med TSS.
@@ -698,16 +776,24 @@ RSS er summen af de blå kvadrater, og TSS er summen af de røde. ESS er forskel
 ```{python}
 #| label: fejlmaal
 def fejlmaal(faktisk, gaet):
-    resid = faktisk - gaet
-    return {"MSE": np.mean(resid ** 2), "RMSE": np.sqrt(np.mean(resid ** 2)),
-            "MAE": np.mean(np.abs(resid)), "MAPE i %": 100 * np.mean(np.abs(resid / faktisk))}
+    """De fire fejlmål for ét sæt gæt."""
+    residualer = faktisk - gaet
+    mse = np.mean(residualer**2)
+    rmse = np.sqrt(mse)
+    mae = np.mean(np.abs(residualer))
+    mape = 100 * np.mean(np.abs(residualer / faktisk))
+    return {"MSE": mse, "RMSE": rmse, "MAE": mae, "MAPE i %": mape}
 
-n = len(y1)
+# .T vender tabellen, så der er én række pr. metode
 enkel_fejl = pd.DataFrame({
-    "gennemsnittet hver dag": fejlmaal(y1, snit),
-    "samme tal som sidste år": fejlmaal(y1, x),
-    "regressionslinjen": fejlmaal(y1, model1.fittedvalues)}).T
-print(f"RSE for linjen: {np.sqrt(rss / (n - 2)):.0f}, standardafvigelse for y: {y1.std():.0f}")
+    "gennemsnittet hver dag": fejlmaal(y, np.mean(y)),
+    "samme tal som sidste år": fejlmaal(y, x),
+    "regressionslinjen": fejlmaal(y, fitted_values),
+}).T
+
+n = len(y)
+rse = np.sqrt(rss / (n - 2))
+print(f"RSE for linjen: {rse:.0f}, standardafvigelse for y: {np.std(y, ddof=1):.0f}")
 enkel_fejl.round(0)
 ```
 
@@ -720,13 +806,14 @@ enkel_fejl.round(0)
 
 ```{python}
 #| label: figur-residualplot
-log_model = sm.OLS(np.log(y1), sm.add_constant(np.log(x))).fit()
+# Samme regression, men med log på begge variable
+log_regression = sm.OLS(np.log(y), sm.add_constant(np.log(x))).fit()
 
-fig, akser = plt.subplots(1, 2, figsize=(10, 3.5))
-for ax, m, titel in zip(akser, [model1, log_model], ["y = gæster", "y = log(gæster)"]):
+fig, axes = plt.subplots(1, 2, figsize=(10, 3.5))
+for ax, m, titel in zip(axes, [regression, log_regression], ["y = gæster", "y = log(gæster)"]):
     ax.scatter(m.fittedvalues, m.resid, color="black", s=8, alpha=1 / 3)
-    ax.axhline(0, color="red")
-    ax.set(title=titel, xlabel="Fitted values", ylabel="Residual")
+    ax.axhline(0, color="red", linestyle="--")
+    ax.set(title=titel, xlabel="Fittede værdier", ylabel="Residualer")
 plt.tight_layout()
 fig.savefig("figurer/residualplot.pdf", bbox_inches="tight")
 plt.show()
@@ -740,22 +827,25 @@ Bliver residualerne større på travle dage, er spredningen ikke jævn (heterosk
 
 ```{python}
 #| label: kalendervariable
+# Antal dage til juleaften samme år. Negativt efter den 24. december
 juleaften = pd.to_datetime(dagligt["aar"].astype(str) + "-12-24")
 dage_til_jul = (juleaften - dagligt["dato"]).dt.days
+
+# Julesæsonen er de sidste 56 dage (8 uger) til og med juleaften
 er_julesaeson = (dage_til_jul >= 0) & (dage_til_jul < 56)
 
-# Uge 1 er de sidste 7 dage før og med juleaften, 0 er dage uden for julesæsonen
+# 1 er de sidste 7 dage til og med juleaften, og 0 er dage uden for julesæsonen
 dagligt["uger_til_jul"] = np.where(er_julesaeson, dage_til_jul // 7 + 1, 0)
 
-# Interaktioner: weekend betyder mere i ferier og i julen
+# Interaktioner: weekend betyder noget andet i ferier og i julen
 dagligt["weekend_x_skoleferie"] = dagligt["weekend"] * dagligt["skoleferie"]
 dagligt["weekend_x_julesaeson"] = dagligt["weekend"] * er_julesaeson
 dagligt["loerdag_x_julesaeson"] = (dagligt["ugedag"] == 5) * er_julesaeson
 
-dag_md = dagligt["dato"].dt.strftime("%d-%m")
-dagligt["juleaftensdag"] = (dag_md == "24-12").astype(int)
-dagligt["nytaarsaftensdag"] = (dag_md == "31-12").astype(int)
-dagligt["dag_paa_aaret"] = dagligt["dato"].dt.dayofyear
+# To enkelte dage, der er stille hvert år
+er_december = dagligt["maaned"] == 12
+dagligt["juleaftensdag"] = (er_december & (dagligt["dato"].dt.day == 24)).astype(int)
+dagligt["nytaarsaftensdag"] = (er_december & (dagligt["dato"].dt.day == 31)).astype(int)
 ```
 
 #### Kandidatvariable
@@ -764,27 +854,33 @@ Ugedag, måned og uger til jul er kategorier, så de laves om til dummyvariable.
 
 ```{python}
 #| label: kandidater
-dummies = pd.get_dummies(dagligt[["ugedag", "maaned", "uger_til_jul"]].astype(str),
-                         drop_first=True, dtype=int)
+# Dummyvariable: én 0/1-kolonne pr. ugedag, måned og uge til jul
+kategorier = ["ugedag", "maaned", "uger_til_jul"]
+dummies = pd.get_dummies(dagligt[kategorier].astype(str), drop_first=True, dtype=int)
 alle = pd.concat([dagligt, dummies], axis=1)
 
-kategorier = ["ugedag", "maaned", "uger_til_jul"]
-vejrvariable = ["temperatur", "nedboer", "sol", "vind"]
-kendt_i_tide = kategorier + [
+kendt_i_tide = [
+    "ugedag", "maaned", "uger_til_jul",
     "helligdag", "dag_foer_helligdag", "dag_efter_helligdag", "indeklemt",
     "ferie_jul", "ferie_vinter", "ferie_paaske", "ferie_sommer", "ferie_efteraar",
     "weekend_x_skoleferie", "weekend_x_julesaeson", "loerdag_x_julesaeson",
     "juleaftensdag", "nytaarsaftensdag", "advent", "jul_i_dgb", "aar",
     "k7_uge", "antal_tyske_ferier", "ferie_norge",
-    "festuge", "northside", "jazzfestival", "halvmarathon", "spot"]
+    "festuge", "northside", "jazzfestival", "halvmarathon", "spot",
+]
 
 def kolonner_for(variable):
+    """Oversæt variable til kolonner. En kategori får alle sine dummyer med."""
     kolonner = []
     for v in variable:
-        kolonner += [k for k in dummies.columns if k.startswith(v + "_")] if v in kategorier else [v]
+        if v in kategorier:
+            kolonner = kolonner + [k for k in dummies.columns if k.startswith(v + "_")]
+        else:
+            kolonner = kolonner + [v]
     return kolonner
 
 print(f"{len(kendt_i_tide)} variable kendes 14 dage før, og {len(vejrvariable)} er vejr")
+print("maaned bliver til:", kolonner_for(["maaned"]))
 ```
 
 - Referencerne er mandag, januar og dage uden for julesæsonen.
@@ -797,20 +893,23 @@ Modellen regner i procent, fordi y er log(gæster). Aftenjul og krydstogtskibe g
 
 ```{python}
 #| label: aftenjul-krydstogt
-# Gæster scannet fra kl. 17 på Aftenjul-dage i 2023 og 2024
-aften = (
-    renset[renset["entranceTime"] >= "17:00:00"]
-    .groupby("entranceDate", as_index=False)["guests"].sum()
-    .rename(columns={"entranceDate": "dato", "guests": "aftengaester"})
-)
-aften["dato"] = pd.to_datetime(aften["dato"])
-aftenjul_dage = dagligt.loc[er_train & (dagligt["aftenjul"] == 1), "dato"]
-aften = aften[aften["dato"].isin(aftenjul_dage)]
-aftengaester = dagligt["dato"].map(aften.set_index("dato")["aftengaester"]).fillna(0)
+# Gæster scannet fra kl. 17, lagt sammen pr. dato
+aften = renset[renset["entranceTime"] >= "17:00:00"]
+aften_pr_dato = aften.groupby("entranceDate")["guests"].sum()
+aften_pr_dato.index = pd.to_datetime(aften_pr_dato.index)
+
+# Behold kun tallet på Aftenjul-dage i træningsdata. Alle andre dage får 0
+er_aftenjul = er_train & (dagligt["aftenjul"] == 1)
+aftengaester = dagligt["dato"].map(aften_pr_dato).where(er_aftenjul, 0)
+snit_aftenjul = aftengaester[er_aftenjul].mean()
+
+# 10 % af passagererne
 krydstogtgaester = 0.10 * dagligt["krydstogt_passagerer"]
 
-y = np.log(dagligt["besog"] - aftengaester - krydstogtgaester)[er_train]
-print(f"Aftenjul: {aften['aftengaester'].mean():,.0f} gæster i snit på {len(aften)} aftener")
+# Det, modellen skal forudsige: log af antal gæster uden de to grupper
+y_train = np.log(dagligt["besog"] - aftengaester - krydstogtgaester)[er_train]
+
+print(f"Aftenjul: {snit_aftenjul:,.0f} gæster i snit på {er_aftenjul.sum()} aftener")
 print(f"Krydstogt: op til {krydstogtgaester.max():.0f} gæster på en dag")
 ```
 
@@ -820,24 +919,33 @@ Nabodage ligner hinanden. Ligger den 14. juli i træning og den 15. juli i test,
 
 ```{python}
 #| label: krydsvalidering
-traen = alle[er_train]
-folds = list(TimeSeriesSplit(n_splits=12, test_size=30).split(traen))
+# Træningsdata med dummyvariable, og de samme 12 folds som i undervisereksemplet
+train = alle[er_train]
+tscv = TimeSeriesSplit(n_splits=ANTAL_FOLDS, test_size=HORISONT)
+folds = list(tscv.split(train))
 
-def krydsvalider(X, model=None):
-    model = model or LinearRegression()
+def til_gaester(log_gaet, tr):
+    """Regn tilbage fra log til gæster, og læg Aftenjul og krydstogt til."""
+    # Snittet af de Aftenjul-dage, modellen er trænet på
+    sete_dage = aftengaester[er_train].iloc[tr]
+    snit_aften = sete_dage[sete_dage > 0].mean()
+    return np.exp(log_gaet) + snit_aften * train["aftenjul"] + krydstogtgaester[er_train]
+
+def krydsvalider(model, X):
+    """Gennemsnitlig fejl over de 12 folds, målt i gæster."""
     fejl = []
-    pred = pd.Series(np.nan, index=X.index)
-    for tr, te in folds:
-        model.fit(X.iloc[tr], y.iloc[tr])
-        # Aftengæster lægges til med gennemsnittet fra de Aftenjul-dage, modellen har set
-        set_foer = aftengaester[er_train].iloc[tr]
-        tillaeg = set_foer[set_foer > 0].mean() * traen["aftenjul"]
-        gaet = np.exp(np.ravel(model.predict(X))) + tillaeg + krydstogtgaester[er_train]
-        pred.iloc[te] = gaet.iloc[te]
-        f_tr = fejlmaal(traen["besog"].iloc[tr], gaet.iloc[tr])
-        f_te = fejlmaal(traen["besog"].iloc[te], gaet.iloc[te])
-        fejl.append({"trænings-MSE": f_tr["MSE"], "test-MSE": f_te["MSE"], "test-MAE": f_te["MAE"]})
-    return pd.DataFrame(fejl).mean(), pred
+    for tr, va in folds:
+        # Træn på foldets træningsdage, og gæt på alle dage
+        m = model.fit(X.iloc[tr], y_train.iloc[tr])
+        gaet = til_gaester(np.ravel(m.predict(X)), tr)
+
+        # Fejlen på de dage, modellen har set (tr), og på de 30 næste (va)
+        fejl_tr = fejlmaal(train["besog"].iloc[tr], gaet.iloc[tr])
+        fejl_va = fejlmaal(train["besog"].iloc[va], gaet.iloc[va])
+        fejl.append({"trænings-MSE": fejl_tr["MSE"],
+                     "test-MSE": fejl_va["MSE"],
+                     "test-MAE": fejl_va["MAE"]})
+    return pd.DataFrame(fejl).mean().to_dict()
 ```
 
 ### Alle variable på én gang
@@ -845,15 +953,22 @@ def krydsvalider(X, model=None):
 ```{python}
 #| label: alle-variable
 def maal(variable):
-    X = traen[kolonner_for(variable)]
-    ols = sm.OLS(y, sm.add_constant(X.astype(float))).fit()
-    return {"antal variable": len(variable), "R2": ols.rsquared,
-            "justeret R2": ols.rsquared_adj, "RSE": np.sqrt(ols.mse_resid),
-            **krydsvalider(X)[0]}
+    """R2, justeret R2, RSE og krydsvalideret fejl for en liste af variable."""
+    X = train[kolonner_for(variable)]
+    ols = sm.OLS(y_train, sm.add_constant(X)).fit()
+    resultat = {
+        "antal variable": len(variable),
+        "R2": ols.rsquared,
+        "justeret R2": ols.rsquared_adj,
+        "RSE": np.sqrt(ols.scale),      # .scale er RSE i anden
+    }
+    resultat.update(krydsvalider(LinearRegression(), X))
+    return resultat
 
-trin1 = pd.DataFrame({"uden vejr": maal(kendt_i_tide),
-                      "med vejr": maal(kendt_i_tide + vejrvariable)}).T.round(3)
-trin1
+pd.DataFrame({
+    "uden vejr": maal(kendt_i_tide),
+    "med vejr": maal(kendt_i_tide + vejrvariable),
+}).T.round(3)
 ```
 
 - R2 stiger altid, når man tilføjer en variabel, også en ligegyldig.
@@ -865,35 +980,48 @@ Jeg bruger forward selection: start uden variable, og tilføj hver gang den, der
 
 ```{python}
 #| label: forward
-def rse(variable):
-    X = sm.add_constant(traen[kolonner_for(variable)].astype(float))
-    return np.sqrt(sm.OLS(y, X).fit().mse_resid)
+def rse_ols(variable):
+    """RSE for en OLS-model med de valgte variable."""
+    X = sm.add_constant(train[kolonner_for(variable)])
+    return np.sqrt(sm.OLS(y_train, X).fit().scale)
 
-def forward(kandidater):
-    valgte, rest, trin = [], list(kandidater), []
-    while rest:
-        bedste = min(rest, key=lambda v: rse(valgte + [v]))
-        valgte.append(bedste)
-        rest.remove(bedste)
-        trin.append({"tilføjet": bedste, **maal(valgte)})
-    return pd.DataFrame(trin).set_index("antal variable")
+def forward_stepwise(kandidater):
+    """Tilføj én variabel ad gangen. Returnér én række pr. trin."""
+    valgt = []      # variablene i den rækkefølge, de blev valgt
+    sti = []        # resultatet efter hvert trin
+    for _ in range(len(kandidater)):
+        # De variable, der ikke er valgt endnu
+        rest = [v for v in kandidater if v not in valgt]
 
-sti = forward(kendt_i_tide)
-sti_vejr = forward(kendt_i_tide + vejrvariable)
+        # RSE for hver mulig udvidelse af modellen med én variabel
+        rse_rest = [rse_ols(valgt + [v]) for v in rest]
+
+        # Den variabel, der giver den laveste RSE, kommer med i modellen
+        bedste = rest[int(np.argmin(rse_rest))]
+        valgt = valgt + [bedste]
+
+        trin = {"tilføjet": bedste}
+        trin.update(maal(valgt))
+        sti.append(trin)
+    return pd.DataFrame(sti).set_index("antal variable")
+
+sti = forward_stepwise(kendt_i_tide)
+sti_vejr = forward_stepwise(kendt_i_tide + vejrvariable)
+
 # Trænings-MSE er med i figuren nedenfor
 sti.drop(columns="trænings-MSE").round(3)
 ```
 
 ```{python}
 #| label: figur-udvaelgelse
-fig, akser = plt.subplots(1, 3, figsize=(11, 3.3))
-akser[0].plot(sti.index, sti["RSE"], color="black")
-akser[1].plot(sti.index, sti["justeret R2"], color="black")
-akser[2].plot(sti.index, sti["trænings-MSE"], color="grey", label="træning")
-akser[2].plot(sti.index, sti["test-MSE"], color="red", label="test")
-for ax, titel in zip(akser, ["RSE", "justeret R2", "MSE"]):
+fig, axes = plt.subplots(1, 3, figsize=(11, 3.3))
+axes[0].plot(sti.index, sti["RSE"], color="black")
+axes[1].plot(sti.index, sti["justeret R2"], color="black")
+axes[2].plot(sti.index, sti["trænings-MSE"], color="grey", label="træning")
+axes[2].plot(sti.index, sti["test-MSE"], color="red", label="test")
+for ax, titel in zip(axes, ["RSE", "justeret R2", "MSE"]):
     ax.set(title=titel, xlabel="Antal variable")
-akser[2].legend()
+axes[2].legend()
 plt.tight_layout()
 fig.savefig("figurer/udvaelgelse.pdf", bbox_inches="tight")
 plt.show()
@@ -902,15 +1030,21 @@ plt.show()
 ```{python}
 #| label: valg-af-antal
 def faerrest(s):
-    # Færrest variable, hvor test-MAE er højst 1 % over den laveste
-    return (s["test-MAE"] <= s["test-MAE"].min() * 1.01).idxmax()
+    """Færrest variable, hvor test-MAE er højst 1 % over den laveste."""
+    graense = s["test-MAE"].min() * 1.01
+    # idxmax finder den første række, hvor betingelsen er sand
+    return (s["test-MAE"] <= graense).idxmax()
 
-pd.DataFrame({navn: {"lavest RSE": s["RSE"].idxmin(),
-                     "højest justeret R2": s["justeret R2"].idxmax(),
-                     "lavest test-MSE": s["test-MSE"].idxmin(),
-                     "lavest test-MAE": s["test-MAE"].idxmin(),
-                     "valgt antal": faerrest(s)}
-              for navn, s in [("uden vejr", sti), ("med vejr", sti_vejr)]})
+valg = {}
+for navn, s in [("uden vejr", sti), ("med vejr", sti_vejr)]:
+    valg[navn] = {
+        "lavest RSE": s["RSE"].idxmin(),
+        "højest justeret R2": s["justeret R2"].idxmax(),
+        "lavest test-MSE": s["test-MSE"].idxmin(),
+        "lavest test-MAE": s["test-MAE"].idxmin(),
+        "valgt antal": faerrest(s),
+    }
+pd.DataFrame(valg)
 ```
 
 Når to modeller er næsten lige gode, tager jeg den simpleste: færrest variable, hvor test-MAE er højst 1 % over den laveste. Jeg vælger efter MAE, fordi MSE mest afgøres af få juledage.
@@ -919,10 +1053,13 @@ Et forbehold: rækkefølgen er fundet på hele 2023 og 2024, også de dage der t
 
 ```{python}
 #| label: valgte-variable
-valgte = list(sti["tilføjet"].loc[:faerrest(sti)])
-valgte_vejr = list(sti_vejr["tilføjet"].loc[:faerrest(sti_vejr)])
+# Variablene fra første trin til og med det valgte antal
+valgte = sti["tilføjet"].loc[:faerrest(sti)].tolist()
+valgte_vejr = sti_vejr["tilføjet"].loc[:faerrest(sti_vejr)].tolist()
+fravalgte = [v for v in kendt_i_tide if v not in valgte]
+
 print("Uden vejr:", ", ".join(valgte))
-print("Fravalgt: ", ", ".join(v for v in kendt_i_tide if v not in valgte))
+print("Fravalgt: ", ", ".join(fravalgte))
 print("Med vejr: ", ", ".join(valgte_vejr))
 ```
 
@@ -934,34 +1071,49 @@ Her sammenlignes polynomier af forskellig grad med dagen på året (1 til 366) s
 
 ```{python}
 #| label: tre-modeller
-tr, te = traen[traen["aar"] == 2023], traen[traen["aar"] == 2024]
+def fit_poly(x, y, grad):
+    """Et polynomium af den valgte grad."""
+    return Polynomial.fit(x, y, grad)
 
-def mse_for_grad(grad):
-    p = Polynomial.fit(tr["dag_paa_aaret"], y[tr.index], grad)
-    return {"trænings-MSE": np.mean((y[tr.index] - p(tr["dag_paa_aaret"])) ** 2),
-            "test-MSE": np.mean((y[te.index] - p(te["dag_paa_aaret"])) ** 2)}
+def mse(y_sand, y_pred):
+    """Gennemsnittet af de kvadrerede fejl."""
+    return np.mean((y_sand - y_pred) ** 2)
+
+# x er dagen på året. Modellen trænes på 2023 og testes på 2024
+er_2023 = train["aar"] == 2023
+x_2023, y_2023 = train.loc[er_2023, "dag_paa_aaret"], y_train[er_2023]
+x_2024, y_2024 = train.loc[~er_2023, "dag_paa_aaret"], y_train[~er_2023]
 
 grader = [1, 2, 3, 5, 8, 12, 15, 18, 22, 25, 30, 35]
-mse_tabel = pd.DataFrame({g: mse_for_grad(g) for g in grader}).T
+raekker = []
+for grad in grader:
+    model = fit_poly(x_2023, y_2023, grad)
+    raekker.append({"trænings-MSE": mse(y_2023, model(x_2023)),
+                    "test-MSE": mse(y_2024, model(x_2024))})
+mse_tabel = pd.DataFrame(raekker, index=grader)
 mse_tabel.loc[[1, 2, 22, 35]].round(3)
 ```
 
 ```{python}
 #| label: figur-tre-modeller
-fig, akser = plt.subplots(1, 2, figsize=(11, 4))
-akser[0].scatter(tr["dag_paa_aaret"], y[tr.index], color="black", alpha=1 / 3, s=10, label="træning (2023)")
-akser[0].scatter(te["dag_paa_aaret"], y[te.index], color="red", alpha=1 / 3, s=10, label="test (2024)")
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4))
+
+# Venstre: de tre modeller oven på træningsdata (sort) og testdata (rød)
+ax1.scatter(x_2023, y_2023, color="black", alpha=1 / 3, s=10, label="træning (2023)")
+ax1.scatter(x_2024, y_2024, color="red", alpha=1 / 3, s=10, label="test (2024)")
 dage = np.arange(1, 366)
 for grad, farve in [(1, "blue"), (2, "red"), (22, "green")]:
-    p = Polynomial.fit(tr["dag_paa_aaret"], y[tr.index], grad)
-    akser[0].plot(dage, p(dage), color=farve, label=f"grad {grad}")
-akser[0].set(xlabel="Dag på året", ylabel="log(gæster)")
-akser[0].legend(fontsize=8)
+    model = fit_poly(x_2023, y_2023, grad)
+    ax1.plot(dage, model(dage), color=farve, label=f"grad {grad}")
+ax1.set(xlabel="Dag på året", ylabel="log(gæster)")
+ax1.legend(fontsize=8)
 
-akser[1].plot(mse_tabel.index, mse_tabel["trænings-MSE"], marker="o", color="grey", label="træning")
-akser[1].plot(mse_tabel.index, mse_tabel["test-MSE"], marker="o", color="red", label="test")
-akser[1].set(xlabel="Polynomiumsgrad", ylabel="MSE på log(gæster)")
-akser[1].legend()
+# Højre: fejlen for hver grad
+ax2.plot(grader, mse_tabel["trænings-MSE"], marker="o", color="grey", label="træning")
+ax2.plot(grader, mse_tabel["test-MSE"], marker="o", color="red", label="test")
+ax2.set(xlabel="Polynomiumsgrad", ylabel="MSE på log(gæster)")
+ax2.legend()
+
 plt.tight_layout()
 fig.savefig("figurer/fleksibilitet.pdf", bbox_inches="tight")
 plt.show()
@@ -975,16 +1127,18 @@ Hvor meget ændrer kurven sig, hvis modellen ser et andet udsnit af dagene? Jeg 
 
 ```{python}
 #| label: figur-bias-varians
-rng = np.random.default_rng(2024)
-fig, akser = plt.subplots(1, 2, figsize=(11, 3.8), sharey=True)
-for ax, grad in zip(akser, [1, 22]):
-    ax.scatter(traen["dag_paa_aaret"], y, color="black", s=5, alpha=0.2)
+rng = np.random.default_rng(2024)  # fast seed, så figuren er ens hver gang
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 3.8), sharey=True)
+for ax, grad in zip(axes, [1, 22]):
+    ax.scatter(train["dag_paa_aaret"], y_train, color="black", s=5, alpha=0.2)
     for i in range(200):
-        valg = rng.choice(traen.index, size=250, replace=False)
-        p = Polynomial.fit(traen.loc[valg, "dag_paa_aaret"], y[valg], grad)
-        ax.plot(dage, p(dage), color="blue", linewidth=0.8, alpha=0.1)
+        # En ny stikprøve på 250 dage giver en ny kurve
+        stikproeve = rng.choice(train.index, size=250, replace=False)
+        model = fit_poly(train.loc[stikproeve, "dag_paa_aaret"], y_train[stikproeve], grad)
+        ax.plot(dage, model(dage), color="blue", linewidth=0.8, alpha=0.1)
     ax.set(title=f"200 modeller, grad {grad}", xlabel="Dag på året", ylim=(4.5, 9.5))
-akser[0].set_ylabel("log(gæster)")
+axes[0].set_ylabel("log(gæster)")
 plt.tight_layout()
 fig.savefig("figurer/bias_varians.pdf", bbox_inches="tight")
 plt.show()
@@ -998,18 +1152,24 @@ Månedsdummyerne er også en form for fleksibilitet. Her bytter jeg måned ud me
 
 ```{python}
 #| label: saeson
-# Skaleret til mellem -1 og 1, som Polynomial.fit gør
+# Dagen på året, skaleret til mellem -1 og 1 som i Polynomial.fit
 z = (alle["dag_paa_aaret"] - 183.5) / 182.5
-for g in range(1, 23):
-    alle[f"saeson_{g}"] = z ** g
-traen = alle[er_train]
+
+# Én kolonne pr. potens: saeson_1 er z, saeson_2 er z i anden osv.
+for grad in range(1, 23):
+    alle[f"saeson_{grad}"] = z ** grad
+train = alle[er_train]
 
 def kolonner_med_kurve(variable, grad):
-    return kolonner_for([v for v in variable if v != "maaned"]) + [f"saeson_{g}" for g in range(1, grad + 1)]
+    """Som kolonner_for, men med et polynomium i stedet for månedsdummyer."""
+    uden_maaned = [v for v in variable if v != "maaned"]
+    kurve = [f"saeson_{g}" for g in range(1, grad + 1)]
+    return kolonner_for(uden_maaned) + kurve
 
-raekker = {"månedsdummyer": krydsvalider(traen[kolonner_for(valgte)])[0]}
+raekker = {"månedsdummyer": krydsvalider(LinearRegression(), train[kolonner_for(valgte)])}
 for grad in [1, 2, 3, 5, 8, 12, 22]:
-    raekker[f"grad {grad}"] = krydsvalider(traen[kolonner_med_kurve(valgte, grad)])[0]
+    X = train[kolonner_med_kurve(valgte, grad)]
+    raekker[f"grad {grad}"] = krydsvalider(LinearRegression(), X)
 saeson_tabel = pd.DataFrame(raekker).T.round(0)
 saeson_tabel
 ```
@@ -1020,13 +1180,21 @@ Jeg vælger grad 2, som har den laveste test-MSE og er enklere end 11 månedsdum
 
 ```{python}
 #| label: vejrkurver
-basis = traen[kolonner_med_kurve(valgte_vejr, 2)]
+X_uden = train[kolonner_med_kurve(valgte, 2)]
+X_vejr = train[kolonner_med_kurve(valgte_vejr, 2)]
+print(f"Uden vejr: {krydsvalider(LinearRegression(), X_uden)['test-MAE']:.0f}")
+
 raekker = {}
 for v in vejrvariable + ["antal_tyske_ferier"]:
-    z = (traen[v] - traen[v].mean()) / traen[v].std()
-    raekker[v] = {f"grad {g}": krydsvalider(basis.assign(**{f"{v}_{k}": z ** k for k in range(2, g + 1)}))[0]["test-MAE"]
-                  for g in [1, 2, 3]}
-print(f"Uden vejr: {krydsvalider(traen[kolonner_med_kurve(valgte, 2)])[0]['test-MAE']:.0f}")
+    # Standardiseret, så potenserne ikke bliver meget store tal
+    z = (train[v] - train[v].mean()) / train[v].std()
+
+    # Grad 1 er variablen, som den er. Derefter lægges én potens til ad gangen
+    X_kurve = X_vejr.copy()
+    raekker[v] = {"grad 1": krydsvalider(LinearRegression(), X_kurve)["test-MAE"]}
+    for grad in [2, 3]:
+        X_kurve[f"{v}_{grad}"] = z ** grad
+        raekker[v][f"grad {grad}"] = krydsvalider(LinearRegression(), X_kurve)["test-MAE"]
 pd.DataFrame(raekker).T.round(0)
 ```
 
@@ -1036,12 +1204,18 @@ Kurverne gav ikke en forbedring, der er værd at tage med, så variablene forbli
 
 ```{python}
 #| label: koefficienter
-X_valgt = sm.add_constant(traen[kolonner_med_kurve(valgte, 2)].astype(float))
-# HAC giver standardfejl, der tåler, at nabodage ligner hinanden
-ols = sm.OLS(y, X_valgt).fit(cov_type="HAC", cov_kwds={"maxlags": 7})
+X = sm.add_constant(train[kolonner_med_kurve(valgte, 2)])
+
+# HAC giver robuste standardfejl, der tåler, at nabodage ligner hinanden
+ols = sm.OLS(y_train, X).fit(cov_type="HAC", cov_kwds={"maxlags": 7})
+
+# 0/1-variablene samt lørdag og søndag
 vis = [v for v in valgte if v not in kategorier] + ["ugedag_5", "ugedag_6"]
-pd.DataFrame({"effekt i %": ((np.exp(ols.params[vis]) - 1) * 100).round(0),
-              "p-værdi": ols.pvalues[vis].round(3)})
+effekt = (np.exp(ols.params) - 1) * 100
+pd.DataFrame({
+    "effekt i %": effekt[vis].round(0),
+    "p-værdi": ols.pvalues[vis].round(3),
+})
 ```
 
 - H0 er, at variablen ingen effekt har. En p-værdi under 0,05 betyder, at H0 bliver forkastet.
@@ -1056,21 +1230,38 @@ De andre modeller får alle variable, der kendes i tide, fordi de selv kan hånd
 
 ```{python}
 #| label: andre-modeller
-X_alle = traen[kolonner_med_kurve(kendt_i_tide, 2)]
+def med_skalering(model):
+    """Pipeline: først skalering, derefter modellen."""
+    return Pipeline([("skaler", StandardScaler()), ("model", model)])
+
+# Én liste pr. modeltype: (værdi af tuningparameteren, model)
 modeller = {
-    "Ridge": [(a, Ridge(alpha=a)) for a in [0.1, 1, 10, 30, 100]],
-    "Lasso": [(a, Lasso(alpha=a, max_iter=50_000)) for a in [0.0001, 0.001, 0.003, 0.01, 0.03]],
-    "PCR": [(k, make_pipeline(PCA(k), LinearRegression())) for k in [10, 15, 20, 30, 40]],
-    "PLS": [(k, PLSRegression(k)) for k in [2, 4, 6, 8, 12]],
-    "KNN": [(k, KNeighborsRegressor(k)) for k in [2, 5, 10, 20]],
+    "Ridge": [(a, med_skalering(Ridge(alpha=a))) for a in [0.1, 1, 10, 30, 100]],
+    "Lasso": [(a, med_skalering(Lasso(alpha=a, max_iter=50_000)))
+              for a in [0.0001, 0.001, 0.003, 0.01, 0.03]],
+    "PCR": [(k, Pipeline([("skaler", StandardScaler()), ("pca", PCA(k)),
+                          ("model", LinearRegression())])) for k in [10, 15, 20, 30, 40]],
+    "PLS": [(k, med_skalering(PLSRegression(k))) for k in [2, 4, 6, 8, 12]],
+    "KNN": [(k, med_skalering(KNeighborsRegressor(k))) for k in [2, 5, 10, 20]],
 }
-raekker = [{"model": "Lineær regression, udvalgte variable", "tuning": "",
-            **krydsvalider(traen[kolonner_med_kurve(valgte, 2)])[0]}]
+
+# Regressionen med de udvalgte variable først
+raekke = {"model": "Lineær regression, udvalgte variable", "tuning": ""}
+raekke.update(krydsvalider(LinearRegression(), train[kolonner_med_kurve(valgte, 2)]))
+raekker = [raekke]
+
+# Krydsvalidér hver modeltype med hver værdi af tuningparameteren
+X_alle = train[kolonner_med_kurve(kendt_i_tide, 2)]
 for navn, udgaver in modeller.items():
-    fejl = {t: krydsvalider(X_alle, make_pipeline(StandardScaler(), m))[0] for t, m in udgaver}
-    bedste = min(fejl, key=lambda t: fejl[t]["test-MAE"])
-    raekker.append({"model": navn, "tuning": bedste, **fejl[bedste]})
-cv_tabel = pd.DataFrame(raekker).sort_values("test-MAE").round(0)
+    for tuning, model in udgaver:
+        raekke = {"model": navn, "tuning": tuning}
+        raekke.update(krydsvalider(model, X_alle))
+        raekker.append(raekke)
+alle_forsoeg = pd.DataFrame(raekker)
+
+# Behold den bedste udgave af hver modeltype
+bedste = alle_forsoeg.loc[alle_forsoeg.groupby("model")["test-MAE"].idxmin()]
+cv_tabel = bedste.sort_values("test-MAE").round(0)
 cv_tabel
 ```
 
@@ -1084,32 +1275,56 @@ Påsken flytter sig, og 22. til 31. december falder på nye ugedage. Derfor lave
 
 ```{python}
 #| label: flyttet
-paaskedag = {2023: pd.Timestamp("2023-04-09"), 2024: pd.Timestamp("2024-03-31"), 2025: pd.Timestamp("2025-04-20")}
+# Påskedag hvert år og besøget på hver dato
+paaskedag = {2023: pd.Timestamp("2023-04-09"), 2024: pd.Timestamp("2024-03-31"),
+             2025: pd.Timestamp("2025-04-20")}
 besog_pr_dato = dagligt.set_index("dato")["besog"]
 
 def sidste_aar_flyttet(raekke):
+    """Gæster sidste år på den dag, der ligner mest."""
     dato = raekke["dato"]
     if dato.year == 2023:
-        return np.nan
+        return np.nan       # der er ingen data for 2022
+
+    # Påsken, Kr. Himmelfart og pinsen: samme afstand til påskedag som i år
     dage_efter_paaske = (dato - paaskedag[dato.year]).days
-    # Palmelørdag til 2. påskedag, Kr. Himmelfart med dagen efter, og pinsen fra lørdag til mandag
-    if -8 <= dage_efter_paaske <= 1 or dage_efter_paaske in [39, 40, 48, 49, 50]:
+    er_paaske = -8 <= dage_efter_paaske <= 1
+    er_himmelfart_eller_pinse = dage_efter_paaske in [39, 40, 48, 49, 50]
+    if er_paaske or er_himmelfart_eller_pinse:
         return besog_pr_dato[paaskedag[dato.year - 1] + pd.Timedelta(days=dage_efter_paaske)]
+
+    # Dagene fra 22. december: samme dato sidste år
     if dato.month == 12 and dato.day >= 22:
         return besog_pr_dato[dato.replace(year=dato.year - 1)]
+
+    # Alle andre dage: samme ugedag sidste år
     return raekke["besog_sidste_aar"]
 
+# axis=1 kører funktionen på én række ad gangen
 dagligt["sidste_aar_flyttet"] = dagligt.apply(sidste_aar_flyttet, axis=1)
 ```
 
 ```{python}
 #| label: blanding
-pred = krydsvalider(traen[kolonner_med_kurve(valgte, 2)])[1]
-v = pred[pred.notna()].index
-vaegte = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
-blanding_tabel = pd.DataFrame({navn: {w: fejlmaal(traen["besog"][v], w * pred[v] + (1 - w) * dagligt.loc[v, navn])["MAE"]
-                                      for w in vaegte + [0.0]}
-                               for navn in ["besog_sidste_aar", "sidste_aar_flyttet"]})
+# Modellens gæt på de 12 valideringsblokke, samlet i én kolonne
+X = train[kolonner_med_kurve(valgte, 2)]
+pred = pd.Series(np.nan, index=train.index)
+for tr, va in folds:
+    m = LinearRegression().fit(X.iloc[tr], y_train.iloc[tr])
+    pred.iloc[va] = til_gaester(m.predict(X), tr).iloc[va]
+
+# Kun de dage, der er med i en valideringsblok
+pred = pred.dropna()
+faktisk = train.loc[pred.index, "besog"]
+
+vaegte = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 0.0]
+blanding_tabel = pd.DataFrame(index=vaegte, columns=["besog_sidste_aar", "sidste_aar_flyttet"], dtype=float)
+for navn in blanding_tabel.columns:
+    sidste_aar = dagligt.loc[pred.index, navn]
+    for w in vaegte:
+        gaet = w * pred + (1 - w) * sidste_aar
+        blanding_tabel.loc[w, navn] = mean_absolute_error(faktisk, gaet)
+
 vaegt = blanding_tabel["sidste_aar_flyttet"].idxmin()
 print("Valgt vægt til modellen:", vaegt)
 blanding_tabel.round(0)
@@ -1124,24 +1339,31 @@ Alle valg ovenfor er truffet på 2023 og 2024. Modellen er dog rettet undervejs,
 ```{python}
 #| label: test
 test = dagligt[~er_train].copy()
-tillaeg = aften["aftengaester"].mean() * test["aftenjul"] + krydstogtgaester[~er_train]
 
-def forudsig(kolonner):
-    model = LinearRegression().fit(traen[kolonner], y)
-    return np.exp(model.predict(alle.loc[~er_train, kolonner])) + tillaeg
+# Aftenjul får gennemsnittet fra 2023 og 2024, og krydstogt er 10 % af passagererne
+tillaeg = snit_aftenjul * test["aftenjul"] + krydstogtgaester[~er_train]
 
-test["alle variable"] = forudsig(kolonner_for(kendt_i_tide))
-test["udvalgte, måned"] = forudsig(kolonner_for(valgte))
-test["valgt model"] = forudsig(kolonner_med_kurve(valgte, 2))
-test["valgt model med vejr"] = forudsig(kolonner_med_kurve(valgte_vejr, 2))
+def forudsig_2025(kolonner):
+    """Træn på hele 2023 og 2024, og gæt på 2025 i antal gæster."""
+    m = LinearRegression().fit(train[kolonner], y_train)
+    X_test = alle.loc[~er_train, kolonner]
+    return np.exp(m.predict(X_test)) + tillaeg
+
+test["alle variable"] = forudsig_2025(kolonner_for(kendt_i_tide))
+test["udvalgte, måned"] = forudsig_2025(kolonner_for(valgte))
+test["valgt model"] = forudsig_2025(kolonner_med_kurve(valgte, 2))
+test["valgt model med vejr"] = forudsig_2025(kolonner_med_kurve(valgte_vejr, 2))
 test["blanding"] = vaegt * test["valgt model"] + (1 - vaegt) * test["sidste_aar_flyttet"]
+
+# De simple metoder, modellen skal slå
 test["samme ugedag sidste år"] = test["besog_sidste_aar"]
 test["sidste år, flyttet"] = test["sidste_aar_flyttet"]
-gns = dagligt[er_train].groupby(["maaned", "ugedag"])["besog"].mean().rename("gns. måned og ugedag")
+gns = train.groupby(["maaned", "ugedag"])["besog"].mean().rename("gns. måned og ugedag")
 test = test.join(gns, on=["maaned", "ugedag"])
 
-def testtabel(navne):
-    return pd.DataFrame({n: fejlmaal(test["besog"], test[n]) for n in navne}).T.round(0)
+def testtabel(metoder):
+    """Fejlmålene på 2025 med én række pr. metode."""
+    return pd.DataFrame({m: fejlmaal(test["besog"], test[m]) for m in metoder}).T.round(0)
 
 testtabel(["alle variable", "udvalgte, måned", "valgt model", "valgt model med vejr", "blanding",
            "samme ugedag sidste år", "sidste år, flyttet", "gns. måned og ugedag"])
@@ -1149,16 +1371,30 @@ testtabel(["alle variable", "udvalgte, måned", "valgt model", "valgt model med 
 
 ```{python}
 #| label: usikkerhed
-# Bootstrap: træk ugerne i 2025 om 5.000 gange, så nabodage følges ad
+# Ugens nummer i 2025, så nabodage følges ad
 uge = (test["dato"] - test["dato"].min()).dt.days // 7
 rng = np.random.default_rng(1)
 
-def forskel(a, b):
-    d = (test["besog"] - test[a]).abs() - (test["besog"] - test[b]).abs()
-    pr_uge = d.groupby(uge).agg(["sum", "size"]).to_numpy()
-    trukket = pr_uge[rng.integers(0, len(pr_uge), size=(5000, len(pr_uge)))].sum(axis=1)
-    lav, hoej = np.percentile(trukket[:, 0] / trukket[:, 1], [2.5, 97.5])
-    return {"forskel i MAE": d.mean(), "fra": lav, "til": hoej}
+def forskel(metode_a, metode_b):
+    """Forskel i MAE mellem to metoder med et 95 %-interval fra bootstrap."""
+    fejl_a = np.abs(test["besog"] - test[metode_a])
+    fejl_b = np.abs(test["besog"] - test[metode_b])
+    d = fejl_a - fejl_b
+
+    # Summen af forskellene og antal dage i hver uge
+    sum_uge = d.groupby(uge).sum().to_numpy()
+    dage_uge = d.groupby(uge).size().to_numpy()
+    antal_uger = len(sum_uge)
+
+    forskelle = np.zeros(5000)
+    for i in range(5000):
+        # Træk lige så mange uger, som der er i året. Den samme uge må gerne komme flere gange
+        trukket = rng.integers(0, antal_uger, size=antal_uger)
+        forskelle[i] = sum_uge[trukket].sum() / dage_uge[trukket].sum()
+
+    # 95 % af forskellene ligger mellem de to grænser
+    fra, til = np.percentile(forskelle, [2.5, 97.5])
+    return {"forskel i MAE": np.mean(d), "fra": fra, "til": til}
 
 pd.DataFrame({
     "valgt model mod sidste år": forskel("valgt model", "samme ugedag sidste år"),
@@ -1166,7 +1402,8 @@ pd.DataFrame({
     "blanding mod sidste år": forskel("blanding", "samme ugedag sidste år"),
     "blanding mod flyttet": forskel("blanding", "sidste år, flyttet"),
     "valgt model mod måned": forskel("valgt model", "udvalgte, måned"),
-    "med vejr mod uden vejr": forskel("valgt model med vejr", "valgt model")}).T.round(0)
+    "med vejr mod uden vejr": forskel("valgt model med vejr", "valgt model"),
+}).T.round(0)
 ```
 
 Et minus betyder, at den første model rammer bedst. Går intervallet fra minus til plus, kan forskellen være tilfældig.
@@ -1175,14 +1412,17 @@ Et minus betyder, at den første model rammer bedst. Går intervallet fra minus 
 
 ```{python}
 #| label: fejl-pr-maaned
+# Positiv afvigelse betyder, at modellen gætter for lavt
 afvigelse = test["besog"] - test["valgt model"]
-pr_maaned = pd.DataFrame({
-    "gns. besøg": test.groupby("maaned")["besog"].mean(),
-    "MAE model": afvigelse.abs().groupby(test["maaned"]).mean(),
-    "MAE sidste år": (test["besog"] - test["besog_sidste_aar"]).abs().groupby(test["maaned"]).mean(),
-    "gns. afvigelse": afvigelse.groupby(test["maaned"]).mean(),
+afvigelse_sidste_aar = test["besog"] - test["besog_sidste_aar"]
+maaned = test["maaned"]
+
+pd.DataFrame({
+    "gns. besøg": test["besog"].groupby(maaned).mean(),
+    "MAE model": np.abs(afvigelse).groupby(maaned).mean(),
+    "MAE sidste år": np.abs(afvigelse_sidste_aar).groupby(maaned).mean(),
+    "gns. afvigelse": afvigelse.groupby(maaned).mean(),
 }).round(0)
-pr_maaned
 ```
 
 ```{python}
